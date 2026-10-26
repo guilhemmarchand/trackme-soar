@@ -39,7 +39,7 @@ Configure a TrackMe asset with the following parameters:
 
 - **Splunk API URL** (`splunk_url`): the Splunkd management URL of your TrackMe deployment, e.g. `https://mysplunk.mydomain.com:8089`.
 - **Splunk bearer token** (`splunk_token`): the bearer token of the TrackMe service account (stored as a sensitive value).
-- **Verify Splunk API SSL certificate** (`verify_ssl`): whether to verify the Splunkd SSL certificate (disabled by default; enable it when Splunkd presents a certificate trusted by SOAR).
+- **Verify Splunk API SSL certificate** (`verify_ssl`): whether to verify the Splunkd SSL certificate (enabled by default, including for existing assets with no explicit setting; disable it only for a trusted Splunkd endpoint whose certificate SOAR cannot validate).
 
 Use the **test connectivity** action to validate the URL, token and network path before running any other action.
 

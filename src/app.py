@@ -140,7 +140,7 @@ class Asset(BaseAsset):
     )
     splunk_token: str = AssetField(description="Splunk bearer token", sensitive=True)
     verify_ssl: bool | None = AssetField(
-        description="Verify Splunk API SSL certificate", default=False
+        description="Verify Splunk API SSL certificate", default=True
     )
     timeout: float | None = AssetField(
         description="Per-request timeout in seconds for TrackMe REST calls",
@@ -240,6 +240,7 @@ class GetAckStatusOutput(TrackMeOutput):
     description="Get Ack status",
     action_type="investigate",
     verbose="This action allows retrieving the acknowledgement status for a given TrackMe entity.",
+    read_only=True,
     summary_type=TrackMeResponseSummary,
 )
 def ack_get(

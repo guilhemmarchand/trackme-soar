@@ -25,8 +25,9 @@ logger = getLogger()
 # Default per-request timeout (seconds) when the asset does not override it.
 DEFAULT_TIMEOUT = 300
 
-# When SSL verification is disabled, requests emits an InsecureRequestWarning on
-# every call; suppress it to keep the action logs clean.
+# SSL verification is on unless the asset explicitly opts out (an unset value
+# verifies, matching upstream 2.0.0). When it is disabled, requests emits an
+# InsecureRequestWarning on every call; suppress it to keep the action logs clean.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -120,7 +121,7 @@ def trackme_rest_call(
             data=data,
             params=params,
             headers=headers,
-            verify=bool(asset.verify_ssl),
+            verify=asset.verify_ssl is not False,
             timeout=timeout,
         )
     except Exception as e:

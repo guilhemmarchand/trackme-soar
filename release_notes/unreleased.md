@@ -8,4 +8,4 @@
 * Added logical group get, delete, and update members actions to round out logical group management
 * Added event ingestion (on poll): TrackMe notable and stateful alert events are ingested as SOAR containers, deduplicated by event_id
 * Kept SSL certificate verification on by default (from 2.0.0) in the SDK app: new assets and existing assets without an explicit setting verify the Splunk API certificate
-* Upgraded to Splunk SOAR SDK 7 and refreshed all locked dependencies to clear known vulnerabilities (PyJWT, cryptography, urllib3, certifi and others)
+* Upgraded to Splunk SOAR SDK 7 and refreshed all locked dependencies to clear known vulnerabilities (PyJWT, cryptography, urllib3, certifi, soupsieve and others)

@@ -446,7 +446,7 @@ wheels = [
 
 [[package]]
 name = "httpx"
-version = "0.28.1"
+version = "0.29.0"
 source = { registry = "https://pypi.python.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -454,9 +454,9 @@ dependencies = [
     { name = "httpcore" },
     { name = "idna" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b1/df/48c586a5fe32a0f01324ee087459e112ebb7224f646c0b5023f5e79e9956/httpx-0.28.1.tar.gz", hash = "sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc", size = 141406, upload-time = "2024-12-06T15:37:23.222Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9a/d5/b4d2c4d397b7c0222635cd069098f232fb5cba31f6749e77b339e263b52c/httpx-0.29.0.tar.gz", hash = "sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593", size = 141642, upload-time = "2026-11-26T15:58:37.028Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl", hash = "sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad", size = 73517, upload-time = "2024-12-06T15:37:21.509Z" },
+    { url = "https://files.pythonhosted.org/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl", hash = "sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1", size = 73532, upload-time = "2026-11-26T15:58:35.703Z" },
 ]
 
 [[package]]
@@ -1098,21 +1098,26 @@ wheels = [
 
 [[package]]
 name = "splunk-soar-sdk"
-version = "7.0.3"
+version = "7.3.1"
 source = { registry = "https://pypi.python.org/simple" }
 dependencies = [
+    { name = "anyio" },
     { name = "authlib" },
     { name = "beautifulsoup4" },
     { name = "bleach" },
     { name = "build" },
+    { name = "certifi" },
     { name = "click" },
+    { name = "cryptography" },
     { name = "distro" },
     { name = "extract-msg" },
     { name = "hatchling" },
     { name = "httpx" },
     { name = "httpx-retries" },
     { name = "humanize" },
+    { name = "idna" },
     { name = "jinja2" },
+    { name = "joserfc" },
     { name = "packaging" },
     { name = "pip-licenses" },
     { name = "pydantic" },
@@ -1120,13 +1125,15 @@ dependencies = [
     { name = "requests" },
     { name = "rich" },
     { name = "setuptools" },
+    { name = "soupsieve" },
     { name = "toml" },
     { name = "tqdm" },
     { name = "typer" },
+    { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/32/54/d6e329020e23c688652490041b8094298a18a2895e2e2d3c872d34cce530/splunk_soar_sdk-7.0.3.tar.gz", hash = "sha256:f235b1742a78f7aa342388b6a3ec9858e4f0b5d927c85c43f7fa5ec1a7748f03", size = 1039137, upload-time = "2026-10-23T15:58:48.985Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/64/aff6b00b5620abd311f06e0939dcf24e5521401caf867ecdaeafe0d0c52e/splunk_soar_sdk-7.3.1.tar.gz", hash = "sha256:52e6b91dc986c8428657302e729417d67eb337548bb2b711e684208607f81e38", size = 1118351, upload-time = "2026-11-24T15:36:04.025Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/11/88/a73c51323c87cc3191b650cda0c7aca37bd4164dd9a55502084e790c2502/splunk_soar_sdk-7.0.3-py3-none-any.whl", hash = "sha256:a47b7083925bbf4359210bb89f4ea338f254c40332014881d55a3c02711b3555", size = 232011, upload-time = "2026-10-23T15:58:46.98Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/3a/6ea581e1783f4eab1079b1e9c63cf316ae3204533eb801d48a5ae8a8899e/splunk_soar_sdk-7.3.1-py3-none-any.whl", hash = "sha256:94a0bd71edd60ecff19f853c7eb256dec8d65c51ec900a076daeacaffba90fe8", size = 258743, upload-time = "2026-11-24T15:36:02.659Z" },
 ]
 
 [[package]]
@@ -1179,7 +1186,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "requests", specifier = ">=2.34.2" },
-    { name = "splunk-soar-sdk", specifier = ">=7.0.3" },
+    { name = "splunk-soar-sdk", specifier = ">=7.3.1,<8" },
 ]
 
 [package.metadata.requires-dev]

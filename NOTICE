@@ -1645,9 +1645,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 @@@@============================================================================
 
-Library: httpx - 0.28.1
+Library: httpx - 0.29.0
 Homepage: https://github.com/encode/httpx
-License: BSD License
+License: BSD-3-Clause
 License Text:
 
 Copyright © 2019, [Encode OSS Ltd](https://www.encode.io/).
@@ -3408,7 +3408,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 @@@@============================================================================
 
-Library: splunk-soar-sdk - 7.0.3
+Library: splunk-soar-sdk - 7.3.1
 Homepage: https://github.com/phantomcyber/splunk-soar-sdk
 License: Apache-2.0
 License Text:

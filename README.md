@@ -236,45 +236,66 @@ Notes:
 
 A typical playbook pattern is: start the advisor, then loop on the status action (with a short delay) until the status is no longer `running`, and act on the returned `result`.
 
+## Upgrading playbooks from connector 2.0.0
+
+This connector requires **Splunk SOAR 7.0.0** or newer and Python 3.13 or 3.15.
+
+The 16 retained actions keep their 2.0.0 names (`get ack status`, `manage entities`, and so on) and identifiers (`ack_get`, `component_manage_entity`, and so on). **run smart status** is removed because SmartStatus has been removed from TrackMe; delete playbook steps that call it.
+
+Declared output datapaths are strings. A value the legacy action returned as a number, such as `ack_is_enabled` `0`, `isAnomaly`, `isOutlier`, `score`, or `failures_count`, is now the string `"0"` (or the decimal text of that number). Compare those datapaths to the string, or coerce with `int()`. List datapaths such as `object_group_members` stay lists. The raw TrackMe response is also in `summary.trackme_response`. The AI job status actions publish `result` as JSON text when TrackMe returns an object.
+
+**add exclusion period** still accepts a numeric epoch for `earliest` and `latest` and sends it to TrackMe as a string. Relative modifiers such as `-2d` are accepted too.
+
 ## Ingestion (on poll)
 
 The connector can ingest TrackMe alert-surface events as SOAR containers. TrackMe generates two event types, each uniquely identified by an `event_id`:
 
-- **Notable events** (`index=trackme_notable sourcetype=trackme:notable`) — ES-style notables.
-- **Stateful events** (`index=trackme_summary sourcetype="trackme:stateful_alerts"`) — the stateful new/ongoing/closed alerting path.
+- **Notable events** (default `index=trackme_notable`, `sourcetype=trackme:notable`) — ES-style notables.
+- **Stateful events** (default `index=trackme_summary`, `sourcetype=trackme:stateful_alerts`) — the stateful new/ongoing/closed alerting path.
 
-On each poll the connector runs a Splunk search (using the asset's Splunk bearer token) over the selected event type(s), and creates one container per event with the event fields on an artifact. Each container's `source_data_identifier` is set to the event's `event_id`, so SOAR deduplicates natively — a repeated `event_id` updates the existing container instead of creating a duplicate, and overlapping poll windows are safe.
+TrackMe can write those events to a custom per-tenant index. Set **ingest_notable_index** and **ingest_stateful_index** to the comma-separated indexes this asset should search. A poll that leaves a custom index off that list completes successfully and misses that tenant's alerts. The defaults are the product indexes above.
+
+On each poll the connector runs a Splunk search (using the asset's Splunk bearer token) over the selected event type(s) and creates one container per event. The full event, including structured values such as CMDB records, is stored on the container `data` and the artifact `data`. Each container's `source_data_identifier` is the event's `event_id`, so a repeated `event_id` reuses the existing container instead of creating a duplicate. The existing container keeps its stored status and data unchanged. If one event type's search fails, events from the other type are still ingested, and the poll then fails so the search error is visible.
+
+Artifact CEF is this fixed set of scalar fields. Playbook filters on ingested alerts should use these keys:
+
+- `event_id`
+- `tenant_id`
+- `object`
+- `object_category`
+- `component`
+- `object_state`
+- `state`
+- `priority`
+- `alert_status`
+- `status_message`
+- `anomaly_reason`
+- `ack_state`
+- `score`
+- `host` (CEF type `host name`)
+- `drilldown_url`, `url`, and `search_url` (CEF type `url`)
+
+Any other field whose name ends in `_url` and whose value is an `http://` or `https://` link is also copied into CEF as a `url`. Dicts and lists, including CMDB records, are not copied into CEF.
 
 Ingestion is controlled by these asset options:
 
 - **ingest_event_type**: `notable`, `stateful`, or `both` (default).
-- **ingest_tenant**: optional comma-separated list of tenant identifiers to restrict ingestion to specific tenants (leave empty to ingest all tenants).
-- **ingest_lookback**: the Splunk earliest-time window searched on every poll (default `-30m`).
-- **ingest_max_events**: maximum total events per poll, across all selected event types.
+- **ingest_tenant**: optional comma-separated list of tenant identifiers. Each identifier is matched literally. Identifiers are letters, digits, `_`, `.`, and `-`. Leave empty to ingest all tenants.
+- **ingest_lookback**: the Splunk earliest-time window searched on every scheduled poll (default `-30m`).
+- **ingest_max_events**: maximum total events per poll, across all selected event types. When the asset omits the value, the cap is 1000. Set `0` for no limit. With both event types enabled, the cap is split evenly and the preferred type rotates each poll, so a cap of 1 alternates and a repeated notable cannot take every slot. If one type returns fewer events than its share, the unused count is given to the other type. A poll never emits more than the cap.
+- **ingest_notable_index** / **ingest_stateful_index**: comma-separated indexes, defaulting to `trackme_notable` and `trackme_summary`.
 
 Ingested containers take the asset's own ingest label, set under **Ingest Settings → Label to apply to objects from this source**.
 
-### Recommended polling configuration
+### Scheduled polls and Poll Now
 
-Every poll searches the full `ingest_lookback` window rather than a narrow
-since-last-poll window. This is a deliberate trade of load for reliability:
-`event_id` dedup means a repeated event never creates a duplicate container, so
-overlapping the window makes it far less likely that a late-arriving or briefly
-missed event is dropped. It is not free — each poll re-runs the whole lookback
-search and the connector re-processes the rows it already saw, so a wider window
-or a shorter interval costs more Splunk search and connector work.
+Scheduled polls search from `ingest_lookback` through now. That overlap is deliberate: a repeated `event_id` reuses the existing container instead of creating a duplicate, and that container keeps its stored status and data unchanged. A late-arriving event is still picked up by a later poll. Each scheduled poll re-runs the lookback search, so a wider window or a shorter interval costs more Splunk search and connector work.
 
-Configure the asset's ingestion settings to poll **every 5 minutes** and leave
-`ingest_lookback` at the default **`-30m`**. A 30-minute window polled every 5
-minutes gives each event several opportunities to be picked up, with the repeats
-absorbed by dedup. Note that `ingest_max_events` caps how many events a single
-poll ingests, so a poll that hits the cap will not reach every event in the
-window — raise the cap (or set it to `0` for no limit) in high-volume
-environments. If your events arrive late, widen `ingest_lookback` rather than
-lengthening the poll interval, and size the cap to match the volume the wider
-window returns.
+**Poll Now** uses the `start_time` and `end_time` window SOAR supplies when both bounds are present. Those bounds are epoch milliseconds and are converted to Splunk epoch seconds, including dates whose millisecond value is below `1000000000000`. A manual poll for a past hour stays inside that hour. When Poll Now does not supply both bounds, the search uses `ingest_lookback` through now.
 
-Configure the asset's ingest settings (polling interval, label) as usual, then use **poll now** to validate ingestion.
+Configure the asset to poll **every 5 minutes** and leave `ingest_lookback` at **`-30m`**. A poll emits at most `ingest_max_events` events. A type that returns fewer than its share gives the remainder to the other type, so a quiet type does not leave the other type capped at half the window. Raise the cap (or set it to `0`) in high-volume environments. If events arrive late, widen `ingest_lookback` and size the cap to the volume that window returns.
+
+Configure the asset's ingest settings (polling interval, label) as usual, then use **Poll Now** to validate ingestion.
 
 ### Configuration variables
 
@@ -289,27 +310,29 @@ VARIABLE | REQUIRED | TYPE | DESCRIPTION
 **ingest_event_type** | optional | string | Which TrackMe alert events to ingest on poll: notable, stateful, or both |
 **ingest_tenant** | optional | string | Optional comma-separated list of tenant identifiers to restrict ingestion to specific TrackMe tenants (leave empty to ingest all tenants) |
 **ingest_lookback** | optional | string | Splunk earliest-time window searched on every poll. Deliberately overlap the poll interval (event_id dedup makes overlap safe, and overlap avoids missing late-arriving events): the default -30m suits a 5 minute poll interval |
-**ingest_max_events** | optional | numeric | Maximum total number of events to ingest per poll, across all selected event types (0 for no limit) |
+**ingest_max_events** | optional | numeric | Maximum total number of events to ingest per poll, across all selected event types. Omitted values use 1000. Set 0 for no limit |
+**ingest_notable_index** | optional | string | Comma-separated Splunk indexes searched for TrackMe notable events. Defaults to trackme_notable. Add a custom per-tenant index or a poll of that tenant succeeds without seeing its notables |
+**ingest_stateful_index** | optional | string | Comma-separated Splunk indexes searched for TrackMe stateful alert events. Defaults to trackme_summary. Add a custom per-tenant index or a poll of that tenant succeeds without seeing its stateful alerts |
 
 ### Supported Actions
 
 [test connectivity](#action-test-connectivity) - test connectivity <br>
-[ack_get](#action-ackget) - Get Ack status <br>
-[ack_manage](#action-ackmanage) - Manage Ack <br>
-[maintenance_status](#action-maintenancestatus) - Check and return the maintenance mode status <br>
-[maintenance_enable](#action-maintenanceenable) - Enable global TrackMe maintenance mode <br>
-[maintenance_disable](#action-maintenancedisable) - Disable global TrackMe maintenance mode <br>
-[tenants_ops_status](#action-tenantsopsstatus) - Get TrackMe Tenants operation status <br>
-[remote_accounts_check_connectivity](#action-remoteaccountscheckconnectivity) - Run a connectivity check for TrackMe remote accounts <br>
-[ml_outliers_train_models](#action-mloutlierstrainmodels) - Requests Machine Learning models training for a given entity <br>
-[ml_outliers_run_monitor](#action-mloutliersrunmonitor) - Runs Machine Learning Outliers monitor process for a given entity <br>
-[ml_outliers_reset_models](#action-mloutliersresetmodels) - Reset all ML outliers models for a given entity <br>
-[ml_outliers_get_models](#action-mloutliersgetmodels) - Get ML Outliers models information for a given entity <br>
-[ml_outliers_add_period_exclusion](#action-mloutliersaddperiodexclusion) - Add an exclusion period to a given ML model <br>
-[component_get_entity](#action-componentgetentity) - Get TrackMe entities realtime data and status <br>
-[component_manage_entity](#action-componentmanageentity) - This action allows managing TrackMe entities <br>
-[logical_group_get_group_for_entity](#action-logicalgroupgetgroupforentity) - Get TrackMe logical groups associations for a given TrackMe entity <br>
-[logical_group_manage](#action-logicalgroupmanage) - Manage TrackMe logical groups <br>
+[get ack status](#action-get-ack-status) - Get Ack status <br>
+[manage ack](#action-manage-ack) - Manage Ack <br>
+[check maintenance status](#action-check-maintenance-status) - Check and return the maintenance mode status <br>
+[enable maintenance mode](#action-enable-maintenance-mode) - Enable global TrackMe maintenance mode <br>
+[disable maintenance mode](#action-disable-maintenance-mode) - Disable global TrackMe maintenance mode <br>
+[get tenants status](#action-get-tenants-status) - Get TrackMe Tenants operation status <br>
+[check connectivity](#action-check-connectivity) - Run a connectivity check for TrackMe remote accounts <br>
+[request outlier models](#action-request-outlier-models) - Requests Machine Learning models training for a given entity <br>
+[run outliers monitor](#action-run-outliers-monitor) - Runs Machine Learning Outliers monitor process for a given entity <br>
+[reset outliers models](#action-reset-outliers-models) - Reset all ML outliers models for a given entity <br>
+[get outliers models](#action-get-outliers-models) - Get ML Outliers models information for a given entity <br>
+[add exclusion period](#action-add-exclusion-period) - Add an exclusion period to a given ML model <br>
+[get entity data](#action-get-entity-data) - Get TrackMe entities realtime data and status <br>
+[manage entities](#action-manage-entities) - This action allows managing TrackMe entities <br>
+[get associations information](#action-get-associations-information) - Get TrackMe logical groups associations for a given TrackMe entity <br>
+[manage logical groups](#action-manage-logical-groups) - Manage TrackMe logical groups <br>
 [entity toggle monitoring](#action-entity-toggle-monitoring) - Enable or disable monitoring for TrackMe entities <br>
 [entity update priority](#action-entity-update-priority) - Update the priority of TrackMe entities <br>
 [entity update sla class](#action-entity-update-sla-class) - Update the SLA class of TrackMe entities <br>
@@ -351,12 +374,16 @@ VARIABLE | REQUIRED | TYPE | DESCRIPTION
 [on poll](#action-on-poll) - Ingest TrackMe notable and/or stateful alert events as SOAR containers.
 
 Events are deduplicated by their TrackMe event_id (mapped to the container
-source_data_identifier), so overlapping poll windows never create duplicates.
-The search window is therefore always the configured `ingest_lookback`
-rather than the narrow since-last-poll window SOAR supplies: a deliberately
-generous, overlapping window (the default pairs a 5 minute poll interval
-with a -30m lookback) means a late-arriving or briefly missed event is still
-picked up by a subsequent poll, and dedup absorbs the repeats.
+source_data_identifier). Scheduled polls search `ingest_lookback` through
+now so a late event is still picked up. Poll Now searches the
+`start_time`/`end_time` window SOAR supplies when both bounds are set,
+converting those epoch milliseconds to Splunk epoch seconds.
+
+The cap is split across enabled types and the preferred type rotates, so a
+cap of 1 alternates. A type that returns fewer events than its share gives
+the remainder to a type that still has events. The poll never emits more
+than the cap. A failed search does not skip the other type; containers from
+the healthy type are yielded and the error is then raised.
 
 ## action: 'test connectivity'
 
@@ -380,7 +407,7 @@ action_result.message | string | | |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ack_get'
+## action: 'get ack status'
 
 Get Ack status
 
@@ -422,7 +449,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ack_manage'
+## action: 'manage ack'
 
 Manage Ack
 
@@ -465,7 +492,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'maintenance_status'
+## action: 'check maintenance status'
 
 Check and return the maintenance mode status
 
@@ -500,7 +527,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'maintenance_enable'
+## action: 'enable maintenance mode'
 
 Enable global TrackMe maintenance mode
 
@@ -547,7 +574,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'maintenance_disable'
+## action: 'disable maintenance mode'
 
 Disable global TrackMe maintenance mode
 
@@ -580,7 +607,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'tenants_ops_status'
+## action: 'get tenants status'
 
 Get TrackMe Tenants operation status
 
@@ -610,7 +637,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'remote_accounts_check_connectivity'
+## action: 'check connectivity'
 
 Run a connectivity check for TrackMe remote accounts
 
@@ -640,7 +667,7 @@ action_result.data.\*.message | string | | remote search connectivity check was 
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ml_outliers_train_models'
+## action: 'request outlier models'
 
 Requests Machine Learning models training for a given entity
 
@@ -670,7 +697,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ml_outliers_run_monitor'
+## action: 'run outliers monitor'
 
 Runs Machine Learning Outliers monitor process for a given entity
 
@@ -700,7 +727,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ml_outliers_reset_models'
+## action: 'reset outliers models'
 
 Reset all ML outliers models for a given entity
 
@@ -730,7 +757,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ml_outliers_get_models'
+## action: 'get outliers models'
 
 Get ML Outliers models information for a given entity
 
@@ -778,11 +805,22 @@ action_result.data.\*.perc_min_lowerbound_deviation | string | | 25.0 |
 action_result.data.\*.perc_min_upperbound_deviation | string | | 25.0 |
 action_result.data.\*.model_storage | string | | kvstore |
 action_result.data.\*.last_exec | string | | 1784153540.9442525 |
+action_result.data.\*.min_value_for_lowerbound_breached | string | | 0 |
+action_result.data.\*.min_value_for_upperbound_breached | string | | 0 |
+action_result.data.\*.ml_model_filename | string | | model.out |
+action_result.data.\*.ml_model_filesize | string | | 1024 |
+action_result.data.\*.ml_model_gen_search | string | | search index=summary |
+action_result.data.\*.ml_model_lookup_owner | string | | nobody |
+action_result.data.\*.ml_model_lookup_share | string | | app |
+action_result.data.\*.ml_model_render_search | string | | search index=summary |
+action_result.data.\*.ml_model_summary_search | string | | search index=summary |
+action_result.data.\*.rules_access_search | string | | search index=summary |
+action_result.data.\*.time_factor | string | | 1 |
 action_result.summary.trackme_response | string | | {"...": "raw TrackMe API response as a JSON string"} |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'ml_outliers_add_period_exclusion'
+## action: 'add exclusion period'
 
 Add an exclusion period to a given ML model
 
@@ -799,8 +837,8 @@ PARAMETER | REQUIRED | DESCRIPTION | TYPE | CONTAINS
 **component** | required | The component value: dsm/dhm/wlk/flx | string | |
 **object** | required | The entity name | string | |
 **model_id** | required | The Machine Learning model identifier | string | |
-**earliest** | optional | The earliest time of the exclusion window (epoch time, or a relative modifier such as -2d) | string | |
-**latest** | optional | The latest time of the exclusion window (epoch time, or a relative modifier such as -1d) | string | |
+**earliest** | optional | The earliest time of the exclusion window. A legacy numeric epoch is accepted and sent as a string; a relative modifier such as -2d is also accepted | string | |
+**latest** | optional | The latest time of the exclusion window. A legacy numeric epoch is accepted and sent as a string; a relative modifier such as -1d is also accepted | string | |
 
 #### Action Output
 
@@ -820,7 +858,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'component_get_entity'
+## action: 'get entity data'
 
 Get TrackMe entities realtime data and status
 
@@ -884,7 +922,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'component_manage_entity'
+## action: 'manage entities'
 
 This action allows managing TrackMe entities
 
@@ -922,7 +960,7 @@ action_result.summary.trackme_response | string | | {"...": "raw TrackMe API res
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'logical_group_get_group_for_entity'
+## action: 'get associations information'
 
 Get TrackMe logical groups associations for a given TrackMe entity
 
@@ -951,11 +989,12 @@ action_result.data.\*.object_group_key | string | | example-group-key |
 action_result.data.\*.object_group_min_green_percent | string | | 50 |
 action_result.data.\*.object_group_mtime | string | | 1713009380.1757667 |
 action_result.data.\*.object_group_mtime_human | string | | 13 Apr 2024 11:56 |
+action_result.data.\*.object_group_members.\* | string | | org_eu_linux:linux_secure |
 action_result.summary.trackme_response | string | | {"...": "raw TrackMe API response as a JSON string"} |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 
-## action: 'logical_group_manage'
+## action: 'manage logical groups'
 
 Manage TrackMe logical groups
 
@@ -1584,6 +1623,7 @@ action_result.message | string | | |
 action_result.parameter.job_id | string | | |
 action_result.data.\*.status | string | | running complete error cancelled |
 action_result.data.\*.error | string | | |
+action_result.data.\*.result | string | | {"summary": "advisor output"} |
 action_result.summary.trackme_response | string | | {"...": "raw TrackMe API response as a JSON string"} |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
@@ -1673,6 +1713,7 @@ action_result.message | string | | |
 action_result.parameter.job_id | string | | |
 action_result.data.\*.status | string | | running complete error cancelled |
 action_result.data.\*.error | string | | |
+action_result.data.\*.result | string | | {"summary": "advisor output"} |
 action_result.summary.trackme_response | string | | {"...": "raw TrackMe API response as a JSON string"} |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
@@ -2328,12 +2369,16 @@ summary.total_objects_successful | numeric | | 1 |
 Ingest TrackMe notable and/or stateful alert events as SOAR containers.
 
 Events are deduplicated by their TrackMe event_id (mapped to the container
-source_data_identifier), so overlapping poll windows never create duplicates.
-The search window is therefore always the configured `ingest_lookback`
-rather than the narrow since-last-poll window SOAR supplies: a deliberately
-generous, overlapping window (the default pairs a 5 minute poll interval
-with a -30m lookback) means a late-arriving or briefly missed event is still
-picked up by a subsequent poll, and dedup absorbs the repeats.
+source_data_identifier). Scheduled polls search `ingest_lookback` through
+now so a late event is still picked up. Poll Now searches the
+`start_time`/`end_time` window SOAR supplies when both bounds are set,
+converting those epoch milliseconds to Splunk epoch seconds.
+
+The cap is split across enabled types and the preferred type rotates, so a
+cap of 1 alternates. A type that returns fewer events than its share gives
+the remainder to a type that still has events. The poll never emits more
+than the cap. A failed search does not skip the other type; containers from
+the healthy type are yielded and the error is then raised.
 
 Type: **ingest** <br>
 Read only: **True**

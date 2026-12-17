@@ -4,19 +4,20 @@
 #
 # This connector interacts with the TrackMe REST API endpoints exposed by
 # Splunkd over HTTPS. It is the splunk-soar-sdk port of the legacy
-# BaseConnector app; the legacy actions are preserved with identical action
-# names, identifiers, parameters and output datapaths so that existing customer
-# playbooks keep working unchanged.
-#
-# NOTE: the legacy action *names* are the snake_case identifiers (ack_get,
-# component_manage_entity, ...) because that is what the legacy manifest
-# shipped. SOAR playbooks dispatch phantom.act(action=...) on the name, so
-# these must never be prettified — doing so breaks every existing playbook.
+# BaseConnector app. The 16 retained legacy actions keep the names and
+# identifiers shipped in the 2.0.0 manifest. SOAR dispatches
+# phantom.act(action=...) on the human-readable name ("get ack status"),
+# while the identifier (ack_get) is the function name. Changing either one
+# breaks existing playbooks. run smart status is not carried over: SmartStatus
+# has been removed from TrackMe.
 
 import contextlib
 import json
+import re
 from collections.abc import Iterator
 from math import isfinite
+from types import UnionType
+from typing import NamedTuple, Union, get_args, get_origin
 
 from pydantic import ConfigDict, model_validator
 from soar_sdk.abstract import SOARClient
@@ -88,17 +89,39 @@ def _result_rows(response: object, key: str = "query_results") -> list:
     return []
 
 
+def _annotation_is_list(annotation: object) -> bool:
+    """True when an output annotation is a list (including ``list[T] | None``)."""
+    origin = get_origin(annotation)
+    if origin is list:
+        return True
+    if origin in (UnionType, Union):
+        return any(
+            _annotation_is_list(arg)
+            for arg in get_args(annotation)
+            if arg is not type(None)
+        )
+    return False
+
+
+def _scalar_to_str(value: object) -> str:
+    """Render one non-string output value without changing its meaning."""
+    if isinstance(value, list | dict):
+        return json.dumps(value)
+    return str(value)
+
+
 class TrackMeOutput(ActionOutput):
     """Base output that documents key datapaths while passing the full TrackMe
     response through unchanged.
 
     The legacy connector added the raw TrackMe API response as the action data
     with no type validation. ``extra="allow"`` preserves any undeclared fields a
-    playbook might read (in their native types), while the validator below coerces
-    the values of *declared* fields to strings so the SDK's typed validation can
-    never reject a real TrackMe response (which may contain nulls, numbers, or
-    "N/A" strings where a schema example suggested otherwise). Declared fields are
-    therefore typed ``str | None`` and exist purely to document datapaths.
+    playbook might read (in their native types). Declared scalar fields are
+    coerced to strings so the SDK's typed validation can never reject a real
+    TrackMe response (which may contain nulls, numbers, or "N/A" strings where
+    a schema example suggested otherwise). Declared list fields, such as
+    ``object_group_members``, stay lists so the playbook editor can select the
+    datapath without turning the list into JSON text.
     """
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
@@ -111,14 +134,18 @@ class TrackMeOutput(ActionOutput):
         coerced = dict(data)
         for name, field in cls.model_fields.items():
             for key in (name, field.alias):
-                if key and key in coerced:
-                    value = coerced[key]
-                    if value is not None and not isinstance(value, str):
-                        coerced[key] = (
-                            json.dumps(value)
-                            if isinstance(value, list | dict)
-                            else str(value)
-                        )
+                if not key or key not in coerced:
+                    continue
+                value = coerced[key]
+                if value is None or isinstance(value, str):
+                    continue
+                if _annotation_is_list(field.annotation) and isinstance(value, list):
+                    coerced[key] = [
+                        item if isinstance(item, str) else _scalar_to_str(item)
+                        for item in value
+                    ]
+                    continue
+                coerced[key] = _scalar_to_str(value)
         return coerced
 
 
@@ -162,8 +189,18 @@ class Asset(BaseAsset):
         category=FieldCategory.INGEST,
     )
     ingest_max_events: float | None = AssetField(
-        description="Maximum total number of events to ingest per poll, across all selected event types (0 for no limit)",
+        description="Maximum total number of events to ingest per poll, across all selected event types. Omitted values use 1000. Set 0 for no limit",
         default=1000,
+        category=FieldCategory.INGEST,
+    )
+    ingest_notable_index: str | None = AssetField(
+        description="Comma-separated Splunk indexes searched for TrackMe notable events. Defaults to trackme_notable. Add a custom per-tenant index or a poll of that tenant succeeds without seeing its notables",
+        default="trackme_notable",
+        category=FieldCategory.INGEST,
+    )
+    ingest_stateful_index: str | None = AssetField(
+        description="Comma-separated Splunk indexes searched for TrackMe stateful alert events. Defaults to trackme_summary. Add a custom per-tenant index or a poll of that tenant succeeds without seeing its stateful alerts",
+        default="trackme_summary",
         category=FieldCategory.INGEST,
     )
 
@@ -236,7 +273,8 @@ class GetAckStatusOutput(TrackMeOutput):
 
 
 @app.action(
-    name="ack_get",
+    name="get ack status",
+    identifier="ack_get",
     description="Get Ack status",
     action_type="investigate",
     verbose="This action allows retrieving the acknowledgement status for a given TrackMe entity.",
@@ -319,7 +357,8 @@ class ManageAckOutput(TrackMeOutput):
 
 
 @app.action(
-    name="ack_manage",
+    name="manage ack",
+    identifier="ack_manage",
     description="Manage Ack",
     action_type="generic",
     read_only=False,
@@ -380,7 +419,8 @@ class CheckMaintenanceStatusOutput(TrackMeOutput):
 
 
 @app.action(
-    name="maintenance_status",
+    name="check maintenance status",
+    identifier="maintenance_status",
     description="Check and return the maintenance mode status",
     action_type="generic",
     read_only=False,
@@ -443,7 +483,8 @@ class EnableMaintenanceModeOutput(TrackMeOutput):
 
 
 @app.action(
-    name="maintenance_enable",
+    name="enable maintenance mode",
+    identifier="maintenance_enable",
     description="Enable global TrackMe maintenance mode",
     action_type="generic",
     read_only=False,
@@ -508,7 +549,8 @@ class DisableMaintenanceModeOutput(TrackMeOutput):
 
 
 @app.action(
-    name="maintenance_disable",
+    name="disable maintenance mode",
+    identifier="maintenance_disable",
     description="Disable global TrackMe maintenance mode",
     action_type="generic",
     read_only=False,
@@ -550,7 +592,8 @@ class GetTenantsStatusOutput(TrackMeOutput):
 
 
 @app.action(
-    name="tenants_ops_status",
+    name="get tenants status",
+    identifier="tenants_ops_status",
     description="Get TrackMe Tenants operation status",
     action_type="generic",
     read_only=False,
@@ -603,7 +646,8 @@ class CheckConnectivityOutput(TrackMeOutput):
 
 
 @app.action(
-    name="remote_accounts_check_connectivity",
+    name="check connectivity",
+    identifier="remote_accounts_check_connectivity",
     description="Run a connectivity check for TrackMe remote accounts",
     action_type="generic",
     read_only=False,
@@ -662,7 +706,8 @@ class RequestOutlierModelsParams(Params):
 
 
 @app.action(
-    name="ml_outliers_train_models",
+    name="request outlier models",
+    identifier="ml_outliers_train_models",
     description="Requests Machine Learning models training for a given entity",
     action_type="generic",
     read_only=False,
@@ -697,7 +742,8 @@ class RunOutliersMonitorParams(Params):
 
 
 @app.action(
-    name="ml_outliers_run_monitor",
+    name="run outliers monitor",
+    identifier="ml_outliers_run_monitor",
     description="Runs Machine Learning Outliers monitor process for a given entity",
     action_type="generic",
     read_only=False,
@@ -732,7 +778,8 @@ class ResetOutliersModelsParams(Params):
 
 
 @app.action(
-    name="ml_outliers_reset_models",
+    name="reset outliers models",
+    identifier="ml_outliers_reset_models",
     description="Reset all ML outliers models for a given entity",
     action_type="generic",
     read_only=False,
@@ -801,10 +848,31 @@ class GetOutliersModelsOutput(TrackMeOutput):
     perc_min_upperbound_deviation: str | None = OutputField(example_values=["25.0"])
     model_storage: str | None = OutputField(example_values=["kvstore"])
     last_exec: str | None = OutputField(example_values=["1784153540.9442525"])
+    # Fields the 2.0.0 manifest published and the first SDK port dropped.
+    min_value_for_lowerbound_breached: str | None = OutputField(example_values=["0"])
+    min_value_for_upperbound_breached: str | None = OutputField(example_values=["0"])
+    ml_model_filename: str | None = OutputField(example_values=["model.out"])
+    ml_model_filesize: str | None = OutputField(example_values=["1024"])
+    ml_model_gen_search: str | None = OutputField(
+        example_values=["search index=summary"]
+    )
+    ml_model_lookup_owner: str | None = OutputField(example_values=["nobody"])
+    ml_model_lookup_share: str | None = OutputField(example_values=["app"])
+    ml_model_render_search: str | None = OutputField(
+        example_values=["search index=summary"]
+    )
+    ml_model_summary_search: str | None = OutputField(
+        example_values=["search index=summary"]
+    )
+    rules_access_search: str | None = OutputField(
+        example_values=["search index=summary"]
+    )
+    time_factor: str | None = OutputField(example_values=["1"])
 
 
 @app.action(
-    name="ml_outliers_get_models",
+    name="get outliers models",
+    identifier="ml_outliers_get_models",
     description="Get ML Outliers models information for a given entity",
     action_type="generic",
     read_only=False,
@@ -830,17 +898,47 @@ def ml_outliers_get_models(
     return (GetOutliersModelsOutput(**item) for item in _result_rows(response))
 
 
+def _epoch_or_time_to_str(value: object) -> object:
+    """Accept a legacy numeric epoch or a time string for earliest/latest.
+
+    The 2.0.0 manifest typed these parameters as numeric, so existing playbooks
+    pass epoch numbers. TrackMe's current endpoint wants a string, and relative
+    modifiers such as ``-2d`` are strings too. Whole floats (``1.0``, which is
+    how the SDK delivers a numeric parameter) are sent without a decimal part.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return value
+    if isinstance(value, float) and not isfinite(value):
+        return value
+    if isinstance(value, float) and value == int(value):
+        return str(int(value))
+    return str(value)
+
+
 class AddExclusionPeriodParams(Params):
     tenant_id: str = Param(description="Tenant identifier")
     component: str = Param(description="The component value: dsm/dhm/wlk/flx")
     object: str = Param(description="The entity name")
     model_id: str = Param(description="The Machine Learning model identifier")
     earliest: str | None = Param(
-        description="The earliest time of the exclusion window (epoch time, or a relative modifier such as -2d)"
+        description="The earliest time of the exclusion window. A legacy numeric epoch is accepted and sent as a string; a relative modifier such as -2d is also accepted"
     )
     latest: str | None = Param(
-        description="The latest time of the exclusion window (epoch time, or a relative modifier such as -1d)"
+        description="The latest time of the exclusion window. A legacy numeric epoch is accepted and sent as a string; a relative modifier such as -1d is also accepted"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_numeric_epochs(cls, data):
+        if not isinstance(data, dict):
+            return data
+        coerced = dict(data)
+        for key in ("earliest", "latest"):
+            if key in coerced:
+                coerced[key] = _epoch_or_time_to_str(coerced[key])
+        return coerced
 
 
 class AddExclusionPeriodOutput(TrackMeOutput):
@@ -851,7 +949,8 @@ class AddExclusionPeriodOutput(TrackMeOutput):
 
 
 @app.action(
-    name="ml_outliers_add_period_exclusion",
+    name="add exclusion period",
+    identifier="ml_outliers_add_period_exclusion",
     description="Add an exclusion period to a given ML model",
     action_type="generic",
     read_only=False,
@@ -950,7 +1049,8 @@ class GetEntityDataOutput(TrackMeOutput):
 
 
 @app.action(
-    name="component_get_entity",
+    name="get entity data",
+    identifier="component_get_entity",
     description="Get TrackMe entities realtime data and status",
     action_type="generic",
     read_only=False,
@@ -1003,76 +1103,111 @@ class ManageEntitiesParams(Params):
     )
 
 
-@app.action(
-    name="component_manage_entity",
-    description="This action allows managing TrackMe entities",
-    action_type="correct",
-    read_only=False,
-    verbose="This action can be used to manage various aspects of TrackMe entities, such as enabling/disabling, deleting entities or maintaining components specific parameters using the extra_attributes JSON object.",
-    summary_type=TrackMeResponseSummary,
-)
-def component_manage_entity(
-    params: ManageEntitiesParams, soar: SOARClient, asset: Asset
-) -> TrackMeGenericOutput:
-    tenant_id = params.tenant_id
-    component = params.component
-    action = params.action
-    filter_object = params.filter_object
-    filter_key = params.filter_key
-    update_comment = params.update_comment
+def _build_lag_policy_request(
+    body: dict, component: str, action: str, extra_attributes: dict
+) -> str:
+    """Validate a lag-policy update and return its TrackMe write endpoint.
 
-    extra_attributes = params.extra_attributes
-    with contextlib.suppress(Exception):
-        extra_attributes = json.loads(extra_attributes)
-    if extra_attributes is not None and not isinstance(extra_attributes, dict):
-        raise ActionFailure("extra_attributes must be a valid JSON object.")
+    Mutates ``body`` with the options that were supplied. The checks match the
+    legacy manage-entities handler, including which false-like values are skipped.
+    """
+    allow_adaptive_delay = extra_attributes.get("allow_adaptive_delay")
+    if allow_adaptive_delay:
+        if allow_adaptive_delay not in ("true", "false"):
+            raise ActionFailure(
+                f"allow_adaptive_delay must be true or false, but got: {allow_adaptive_delay}"
+            )
+        body["allow_adaptive_delay"] = allow_adaptive_delay
 
-    target_endpoint = None
-    if bool(filter_object) == bool(filter_key):
-        raise ActionFailure(
-            "Exactly one of filter_object or filter_key must be provided."
-        )
+    data_lag_alert_kpis = extra_attributes.get("data_lag_alert_kpis")
+    if data_lag_alert_kpis:
+        if data_lag_alert_kpis not in (
+            "all_kpis",
+            "lag_ingestion_kpi",
+            "lag_event_kpi",
+        ):
+            raise ActionFailure(
+                "data_lag_alert_kpis must be all_kpis, lag_ingestion_kpi, or "
+                f"lag_event_kpi, but got: {data_lag_alert_kpis}"
+            )
+        body["data_lag_alert_kpis"] = data_lag_alert_kpis
 
-    body = {"tenant_id": tenant_id}
-    if filter_object:
-        body["object_list"] = filter_object
-    else:
-        body["keys_list"] = filter_key
+    data_max_delay_allowed = extra_attributes.get("data_max_delay_allowed")
+    if data_max_delay_allowed:
+        if not isinstance(data_max_delay_allowed, int):
+            raise ActionFailure(
+                f"data_max_delay_allowed must be an integer, but got: {data_max_delay_allowed}"
+            )
+        body["data_max_delay_allowed"] = data_max_delay_allowed
 
-    if update_comment:
-        body["update_comment"] = update_comment
+    data_max_lag_allowed = extra_attributes.get("data_max_lag_allowed")
+    if data_max_lag_allowed:
+        if not isinstance(data_max_lag_allowed, int):
+            raise ActionFailure(
+                f"data_max_lag_allowed must be an integer, but got: {data_max_lag_allowed}"
+            )
+        body["data_max_lag_allowed"] = data_max_lag_allowed
 
-    allowed_actions = [
-        "enable",
-        "disable",
-        "delete",
-        "manage_dsm_sampling",
-        "update_hours_ranges",
-        "update_wdays",
-        "update_priority",
-        "update_lag_policy",
-        "update_dcount_host",
-        "update_manual_tags",
-    ]
-    if action not in allowed_actions:
-        raise ActionFailure(
-            f"Invalid action={action}, valid actions are: {allowed_actions}"
-        )
+    data_override_lagging_class = extra_attributes.get("data_override_lagging_class")
+    if data_override_lagging_class:
+        if data_override_lagging_class not in ("true", "false"):
+            raise ActionFailure(
+                "data_override_lagging_class must be true or false, but got: "
+                f"{data_override_lagging_class}"
+            )
+        body["data_override_lagging_class"] = data_override_lagging_class
 
-    prefix = (
-        _COMPONENT_PREFIX_ALL.get(component)
-        if component in _LEGACY_COMPONENTS
-        else None
-    )
+    future_tolerance = extra_attributes.get("future_tolerance")
+    if future_tolerance:
+        if not isinstance(future_tolerance, int):
+            raise ActionFailure(
+                f"future_tolerance must be an integer, but got: {future_tolerance}"
+            )
+        body["future_tolerance"] = future_tolerance
 
+    splk_dhm_alerting_policy = extra_attributes.get("splk_dhm_alerting_policy")
+    if splk_dhm_alerting_policy:
+        if component != "dhm":
+            raise ActionFailure(
+                f"splk_dhm_alerting_policy is only valid for dhm component, but got: {component}"
+            )
+        if splk_dhm_alerting_policy not in (
+            "all_kpis",
+            "lag_ingestion_kpi",
+            "lag_event_kpi",
+        ):
+            raise ActionFailure(
+                "splk_dhm_alerting_policy must be all_kpis, lag_ingestion_kpi, or "
+                f"lag_event_kpi, but got: {splk_dhm_alerting_policy}"
+            )
+        body["splk_dhm_alerting_policy"] = splk_dhm_alerting_policy
+
+    if component == "dsm":
+        return "/services/trackme/v2/splk_dsm/write/ds_update_lag_policy"
+    if component == "dhm":
+        return "/services/trackme/v2/splk_dhm/write/dh_update_lag_policy"
+    raise ActionFailure(f'Component "{component}" does not support action "{action}"')
+
+
+def _manage_entity_endpoint(
+    component: str,
+    action: str,
+    prefix: str | None,
+    body: dict,
+    extra_attributes,
+) -> str | None:
+    """Build one manage-entities request and return its endpoint, if any.
+
+    ``None`` means the component does not support the action; the caller turns
+    that into the same action failure the inline handler used to raise.
+    """
     if action in ("enable", "disable"):
         body["action"] = action
         if prefix:
-            target_endpoint = (
-                f"/services/trackme/v2/splk_{component}/write/{prefix}_monitoring"
-            )
+            return f"/services/trackme/v2/splk_{component}/write/{prefix}_monitoring"
+        return None
 
-    elif action == "delete":
+    if action == "delete":
         deletion_type = "temporary"
         if extra_attributes:
             try:
@@ -1081,11 +1216,10 @@ def component_manage_entity(
                 deletion_type = "temporary"
         body["deletion_type"] = deletion_type
         if prefix:
-            target_endpoint = (
-                f"/services/trackme/v2/splk_{component}/write/{prefix}_delete"
-            )
+            return f"/services/trackme/v2/splk_{component}/write/{prefix}_delete"
+        return None
 
-    elif action == "manage_dsm_sampling":
+    if action == "manage_dsm_sampling":
         if component != "dsm":
             raise ActionFailure(
                 f'Component "{component}" does not support action "{action}" '
@@ -1117,13 +1251,8 @@ def component_manage_entity(
         body["action"] = sampling_action
 
         if sampling_action in ("enable", "disable", "reset", "run"):
-            target_endpoint = (
-                "/services/trackme/v2/splk_dsm/write/ds_manage_data_sampling"
-            )
-        elif sampling_action == "update_no_records":
-            target_endpoint = (
-                "/services/trackme/v2/splk_dsm/write/ds_update_data_sampling_records_nr"
-            )
+            return "/services/trackme/v2/splk_dsm/write/ds_manage_data_sampling"
+        if sampling_action == "update_no_records":
             try:
                 data_sampling_nr = extra_attributes["data_sampling_nr"]
                 if not isinstance(data_sampling_nr, int):
@@ -1139,8 +1268,12 @@ def component_manage_entity(
                     f"action={action} requires data_sampling_nr to be set in "
                     "extra_attributes as an integer value."
                 ) from e
+            return (
+                "/services/trackme/v2/splk_dsm/write/ds_update_data_sampling_records_nr"
+            )
+        return None
 
-    elif action == "update_hours_ranges":
+    if action == "update_hours_ranges":
         if not extra_attributes:
             raise ActionFailure(
                 f"When request action={action}, you must provide in extra_attributes "
@@ -1162,9 +1295,10 @@ def component_manage_entity(
             )
         body["monitoring_hours_ranges"] = hours_ranges
         if prefix:
-            target_endpoint = f"/services/trackme/v2/splk_{component}/write/{prefix}_update_hours_ranges"
+            return f"/services/trackme/v2/splk_{component}/write/{prefix}_update_hours_ranges"
+        return None
 
-    elif action == "update_wdays":
+    if action == "update_wdays":
         if not extra_attributes:
             raise ActionFailure(
                 f"When request action={action}, you must provide in extra_attributes "
@@ -1187,11 +1321,10 @@ def component_manage_entity(
             )
         body["monitoring_wdays"] = wdays
         if prefix:
-            target_endpoint = (
-                f"/services/trackme/v2/splk_{component}/write/{prefix}_update_wdays"
-            )
+            return f"/services/trackme/v2/splk_{component}/write/{prefix}_update_wdays"
+        return None
 
-    elif action == "update_priority":
+    if action == "update_priority":
         if not extra_attributes:
             raise ActionFailure(
                 f"When request action={action}, you must provide in extra_attributes "
@@ -1209,101 +1342,20 @@ def component_manage_entity(
             )
         body["priority"] = priority
         if prefix:
-            target_endpoint = (
+            return (
                 f"/services/trackme/v2/splk_{component}/write/{prefix}_update_priority"
             )
+        return None
 
-    elif action == "update_lag_policy":
+    if action == "update_lag_policy":
         if not extra_attributes:
             raise ActionFailure(
                 f"When request action={action}, you must provide in extra_attributes "
                 "at least one lag policy option"
             )
-        allow_adaptive_delay = extra_attributes.get("allow_adaptive_delay", None)
-        if allow_adaptive_delay:
-            if allow_adaptive_delay not in ("true", "false"):
-                raise ActionFailure(
-                    f"allow_adaptive_delay must be true or false, but got: {allow_adaptive_delay}"
-                )
-            body["allow_adaptive_delay"] = allow_adaptive_delay
+        return _build_lag_policy_request(body, component, action, extra_attributes)
 
-        data_lag_alert_kpis = extra_attributes.get("data_lag_alert_kpis", None)
-        if data_lag_alert_kpis:
-            if data_lag_alert_kpis not in (
-                "all_kpis",
-                "lag_ingestion_kpi",
-                "lag_event_kpi",
-            ):
-                raise ActionFailure(
-                    "data_lag_alert_kpis must be all_kpis, lag_ingestion_kpi, or "
-                    f"lag_event_kpi, but got: {data_lag_alert_kpis}"
-                )
-            body["data_lag_alert_kpis"] = data_lag_alert_kpis
-
-        data_max_delay_allowed = extra_attributes.get("data_max_delay_allowed", None)
-        if data_max_delay_allowed:
-            if not isinstance(data_max_delay_allowed, int):
-                raise ActionFailure(
-                    f"data_max_delay_allowed must be an integer, but got: {data_max_delay_allowed}"
-                )
-            body["data_max_delay_allowed"] = data_max_delay_allowed
-
-        data_max_lag_allowed = extra_attributes.get("data_max_lag_allowed", None)
-        if data_max_lag_allowed:
-            if not isinstance(data_max_lag_allowed, int):
-                raise ActionFailure(
-                    f"data_max_lag_allowed must be an integer, but got: {data_max_lag_allowed}"
-                )
-            body["data_max_lag_allowed"] = data_max_lag_allowed
-
-        data_override_lagging_class = extra_attributes.get(
-            "data_override_lagging_class", None
-        )
-        if data_override_lagging_class:
-            if data_override_lagging_class not in ("true", "false"):
-                raise ActionFailure(
-                    "data_override_lagging_class must be true or false, but got: "
-                    f"{data_override_lagging_class}"
-                )
-            body["data_override_lagging_class"] = data_override_lagging_class
-
-        future_tolerance = extra_attributes.get("future_tolerance", None)
-        if future_tolerance:
-            if not isinstance(future_tolerance, int):
-                raise ActionFailure(
-                    f"future_tolerance must be an integer, but got: {future_tolerance}"
-                )
-            body["future_tolerance"] = future_tolerance
-
-        splk_dhm_alerting_policy = extra_attributes.get(
-            "splk_dhm_alerting_policy", None
-        )
-        if splk_dhm_alerting_policy:
-            if component != "dhm":
-                raise ActionFailure(
-                    f"splk_dhm_alerting_policy is only valid for dhm component, but got: {component}"
-                )
-            if splk_dhm_alerting_policy not in (
-                "all_kpis",
-                "lag_ingestion_kpi",
-                "lag_event_kpi",
-            ):
-                raise ActionFailure(
-                    "splk_dhm_alerting_policy must be all_kpis, lag_ingestion_kpi, or "
-                    f"lag_event_kpi, but got: {splk_dhm_alerting_policy}"
-                )
-            body["splk_dhm_alerting_policy"] = splk_dhm_alerting_policy
-
-        if component == "dsm":
-            target_endpoint = "/services/trackme/v2/splk_dsm/write/ds_update_lag_policy"
-        elif component == "dhm":
-            target_endpoint = "/services/trackme/v2/splk_dhm/write/dh_update_lag_policy"
-        else:
-            raise ActionFailure(
-                f'Component "{component}" does not support action "{action}"'
-            )
-
-    elif action == "update_dcount_host":
+    if action == "update_dcount_host":
         if component != "dsm":
             raise ActionFailure(
                 f'Component "{component}" does not support action "{action}"'
@@ -1344,11 +1396,9 @@ def component_manage_entity(
                 )
             body["min_dcount_field"] = min_dcount_field
 
-        target_endpoint = (
-            "/services/trackme/v2/splk_dsm/write/ds_update_min_dcount_host"
-        )
+        return "/services/trackme/v2/splk_dsm/write/ds_update_min_dcount_host"
 
-    elif action == "update_manual_tags":
+    if action == "update_manual_tags":
         if component != "dsm":
             raise ActionFailure(
                 f'Component "{component}" does not support action "{action}"'
@@ -1366,7 +1416,76 @@ def component_manage_entity(
             raise ActionFailure(
                 f"tags_manual must be set in extra_attributes when action={action}"
             ) from e
-        target_endpoint = "/services/trackme/v2/splk_dsm/write/ds_update_manual_tags"
+        return "/services/trackme/v2/splk_dsm/write/ds_update_manual_tags"
+
+    return None
+
+
+@app.action(
+    name="manage entities",
+    identifier="component_manage_entity",
+    description="This action allows managing TrackMe entities",
+    action_type="correct",
+    read_only=False,
+    verbose="This action can be used to manage various aspects of TrackMe entities, such as enabling/disabling, deleting entities or maintaining components specific parameters using the extra_attributes JSON object.",
+    summary_type=TrackMeResponseSummary,
+)
+def component_manage_entity(
+    params: ManageEntitiesParams, soar: SOARClient, asset: Asset
+) -> TrackMeGenericOutput:
+    tenant_id = params.tenant_id
+    component = params.component
+    action = params.action
+    filter_object = params.filter_object
+    filter_key = params.filter_key
+    update_comment = params.update_comment
+
+    extra_attributes = params.extra_attributes
+    with contextlib.suppress(Exception):
+        extra_attributes = json.loads(extra_attributes)
+    if extra_attributes is not None and not isinstance(extra_attributes, dict):
+        raise ActionFailure("extra_attributes must be a valid JSON object.")
+
+    if bool(filter_object) == bool(filter_key):
+        raise ActionFailure(
+            "Exactly one of filter_object or filter_key must be provided."
+        )
+
+    body = {"tenant_id": tenant_id}
+    if filter_object:
+        body["object_list"] = filter_object
+    else:
+        body["keys_list"] = filter_key
+
+    if update_comment:
+        body["update_comment"] = update_comment
+
+    allowed_actions = [
+        "enable",
+        "disable",
+        "delete",
+        "manage_dsm_sampling",
+        "update_hours_ranges",
+        "update_wdays",
+        "update_priority",
+        "update_lag_policy",
+        "update_dcount_host",
+        "update_manual_tags",
+    ]
+    if action not in allowed_actions:
+        raise ActionFailure(
+            f"Invalid action={action}, valid actions are: {allowed_actions}"
+        )
+
+    prefix = (
+        _COMPONENT_PREFIX_ALL.get(component)
+        if component in _LEGACY_COMPONENTS
+        else None
+    )
+
+    target_endpoint = _manage_entity_endpoint(
+        component, action, prefix, body, extra_attributes
+    )
 
     if not target_endpoint:
         raise ActionFailure(
@@ -1404,10 +1523,14 @@ class GetAssociationsInformationOutput(TrackMeOutput):
     object_group_mtime_human: str | None = OutputField(
         example_values=["13 Apr 2024 11:56"]
     )
+    object_group_members: list[str] | None = OutputField(
+        example_values=["org_eu_linux:linux_secure"]
+    )
 
 
 @app.action(
-    name="logical_group_get_group_for_entity",
+    name="get associations information",
+    identifier="logical_group_get_group_for_entity",
     description="Get TrackMe logical groups associations for a given TrackMe entity",
     action_type="generic",
     read_only=False,
@@ -1491,7 +1614,8 @@ class ManageLogicalGroupsParams(Params):
 
 
 @app.action(
-    name="logical_group_manage",
+    name="manage logical groups",
+    identifier="logical_group_manage",
     description="Manage TrackMe logical groups",
     action_type="generic",
     read_only=False,
@@ -2341,6 +2465,10 @@ class AiJobStatusOutput(TrackMeOutput):
         example_values=["running", "complete", "error", "cancelled"]
     )
     error: str | None = OutputField(example_values=[""])
+    # A completed job's advisor/routine payload. Declared so the playbook
+    # editor can select it. Objects are JSON text, matching the connector's
+    # scalar-output contract; the raw response also stays in the summary.
+    result: str | None = OutputField(example_values=['{"summary": "advisor output"}'])
 
 
 class AiJobCancelOutput(TrackMeOutput):
@@ -3411,22 +3539,33 @@ def disruption_update_min_time(
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 — ingestion (on poll): TrackMe alert events -> SOAR containers
+# Ingestion (on poll): TrackMe alert events -> SOAR containers
 #
-# TrackMe generates two alert-surface event types, each written to a Splunk
-# index and uniquely identified by event_id:
+# TrackMe writes two alert-surface event types, each uniquely identified by
+# event_id. The product defaults are:
 #   * notable  -> index=trackme_notable  sourcetype=trackme:notable
 #   * stateful -> index=trackme_summary  sourcetype=trackme:stateful_alerts
-# The on_poll action searches those indexes and yields one SOAR container per
-# event, mapping event_id to the container source_data_identifier so SOAR
-# deduplicates natively (a repeated event_id updates the container instead of
-# creating a duplicate). This makes overlapping poll windows safe.
+# A tenant can use a custom index. Those indexes are asset settings
+# (ingest_notable_index / ingest_stateful_index); a poll that does not list
+# them will not see that tenant's alerts.
+#
+# event_id is the container source_data_identifier, so a repeated event_id
+# reuses the existing container instead of creating a duplicate. The existing
+# container keeps its stored status and data unchanged. Scheduled polls still
+# search the overlapping ingest_lookback window so a late-arriving event is
+# picked up. Poll Now converts the start_time/end_time window SOAR passes
+# (epoch milliseconds) to Splunk epoch seconds.
 # ---------------------------------------------------------------------------
 
 
+_DEFAULT_INGEST_CAP = 1000
+_INGEST_ROTATION_KEY = "ingest_type_rotation"
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
 _INGEST_SOURCES = {
-    "notable": ("trackme_notable", "trackme:notable"),
-    "stateful": ("trackme_summary", "trackme:stateful_alerts"),
+    "notable": ("trackme_notable", "trackme:notable", "ingest_notable_index"),
+    "stateful": ("trackme_summary", "trackme:stateful_alerts", "ingest_stateful_index"),
 }
 _STATE_SEVERITY = {"red": "high", "orange": "medium", "yellow": "low", "green": "low"}
 _PRIORITY_SEVERITY = {
@@ -3435,6 +3574,156 @@ _PRIORITY_SEVERITY = {
     "medium": "medium",
     "low": "low",
 }
+# Scalar fields playbooks are expected to filter on. Structured values such as
+# CMDB records stay on the container and artifact data, not in CEF.
+_CEF_FIELDS = (
+    "event_id",
+    "tenant_id",
+    "object",
+    "object_category",
+    "component",
+    "object_state",
+    "state",
+    "priority",
+    "alert_status",
+    "status_message",
+    "anomaly_reason",
+    "ack_state",
+    "score",
+    "host",
+    "drilldown_url",
+    "url",
+    "search_url",
+)
+_CEF_FIELD_TYPES = {
+    "drilldown_url": ["url"],
+    "url": ["url"],
+    "search_url": ["url"],
+    "host": ["host name"],
+}
+
+
+def _spl_quoted(value: str) -> str:
+    """Quote a value for a Splunk SPL string comparison."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _validated_tenants(raw: str | None) -> list[str]:
+    """Return tenant ids that are safe to match literally in SPL."""
+    tenants = _csv_to_list(raw) if raw else []
+    invalid = [tenant for tenant in tenants if not _TENANT_ID_RE.fullmatch(tenant)]
+    if invalid:
+        shown = ", ".join(tenant[:64] for tenant in invalid)
+        raise AssetMisconfiguration(
+            "ingest_tenant contains an identifier that is not a literal TrackMe "
+            f"tenant id (letters, digits, '_', '.', '-'): {shown}"
+        )
+    return tenants
+
+
+def _tenant_clause(tenants: list[str]) -> str:
+    """SPL predicate that matches each tenant id as a quoted literal."""
+    if not tenants:
+        return ""
+    terms = [f"tenant_id={_spl_quoted(tenant)}" for tenant in tenants]
+    if len(terms) == 1:
+        return f" {terms[0]}"
+    return " (" + " OR ".join(terms) + ")"
+
+
+def _validated_indexes(raw: str | None, default: str) -> list[str]:
+    """Return Splunk index names, falling back to the product default."""
+    indexes = _csv_to_list(raw) if raw else [default]
+    invalid = [name for name in indexes if not _INDEX_NAME_RE.fullmatch(name)]
+    if invalid:
+        shown = ", ".join(name[:64] for name in invalid)
+        raise AssetMisconfiguration(
+            "An ingest index name is not a literal Splunk index "
+            f"(letters, digits, '_', '-'): {shown}"
+        )
+    return indexes
+
+
+def _index_clause(indexes: list[str]) -> str:
+    if len(indexes) == 1:
+        return f"index={indexes[0]}"
+    return "(" + " OR ".join(f"index={name}" for name in indexes) + ")"
+
+
+def _poll_bound_to_splunk(value: float | int) -> str:
+    """Convert a SOAR poll bound from epoch milliseconds to Splunk seconds.
+
+    OnPollParams documents start_time and end_time as epoch milliseconds.
+    Every finite bound is divided by 1000, including dates before September
+    2001 whose millisecond form is below 1e12.
+    """
+    number = float(value)
+    if not isfinite(number):
+        raise AssetMisconfiguration(
+            f"Poll time bound '{value}' is not a finite epoch value."
+        )
+    number /= 1000.0
+    if number == int(number):
+        return str(int(number))
+    rendered = format(number, ".6f").rstrip("0").rstrip(".")
+    return rendered or "0"
+
+
+def _poll_search_window(params: OnPollParams, asset: Asset) -> tuple[str, str]:
+    """Scheduled polls overlap ingest_lookback. Poll Now uses SOAR's window."""
+    if (
+        params.is_manual_poll()
+        and params.start_time is not None
+        and params.end_time is not None
+    ):
+        return (
+            _poll_bound_to_splunk(params.start_time),
+            _poll_bound_to_splunk(params.end_time),
+        )
+    return asset.ingest_lookback or "-30m", "now"
+
+
+def _rotate_event_types(types: list[str], rotation: int) -> list[str]:
+    if len(types) < 2:
+        return list(types)
+    shift = rotation % len(types)
+    return types[shift:] + types[:shift]
+
+
+def _ingest_type_budgets(types: list[str], cap: int) -> dict[str, int | None]:
+    """Split a per-poll cap so every enabled event type can make progress.
+
+    ``cap`` of 0 means unlimited (``None`` per type). A positive cap is divided
+    evenly and the remainder goes to the types at the front of ``types``. The
+    caller rotates that order each poll, so a cap of 1 alternates which type
+    is searched first and a repeated notable cannot consume every poll. The
+    caller then gives a type's unused share to a type that still has events.
+    """
+    if cap <= 0:
+        return {event_type: None for event_type in types}
+    count = len(types)
+    if count == 0:
+        return {}
+    base, extra = divmod(cap, count)
+    budgets: dict[str, int | None] = {event_type: base for event_type in types}
+    for event_type in types[:extra]:
+        budgets[event_type] = base + 1
+    return budgets
+
+
+def _take_ingest_rotation(asset: Asset, enabled: int) -> int:
+    """Return the rotation for this poll and advance it for the next one."""
+    if enabled < 2:
+        return 0
+    state = asset.ingest_state
+    raw = state.get(_INGEST_ROTATION_KEY, 0)
+    try:
+        rotation = int(raw)
+    except (TypeError, ValueError):
+        rotation = 0
+    state[_INGEST_ROTATION_KEY] = rotation + 1
+    return rotation
 
 
 def _parse_event(row: dict) -> dict:
@@ -3461,22 +3750,64 @@ def _ingest_severity(event: dict) -> str:
     return _PRIORITY_SEVERITY.get((event.get("priority") or "").lower(), "medium")
 
 
+def _cef_text(value: object) -> str | None:
+    """CEF values are scalars. Dicts and lists stay out of CEF."""
+    if value is None or isinstance(value, dict | list):
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        if not isfinite(value):
+            return None
+        if value == int(value):
+            return str(int(value))
+    text = str(value).strip()
+    return text or None
+
+
+def _event_cef(event: dict) -> tuple[dict, dict]:
+    cef: dict[str, str] = {}
+    cef_types: dict[str, list[str]] = {}
+    for key in _CEF_FIELDS:
+        text = _cef_text(event.get(key))
+        if text is None:
+            continue
+        cef[key] = text
+        if key in _CEF_FIELD_TYPES:
+            cef_types[key] = list(_CEF_FIELD_TYPES[key])
+    for key, value in event.items():
+        if key in cef or not isinstance(key, str) or key.startswith("_"):
+            continue
+        if not key.endswith("_url"):
+            continue
+        text = _cef_text(value)
+        if text and text.startswith(("http://", "https://")):
+            cef[key] = text
+            cef_types[key] = ["url"]
+    return cef, cef_types
+
+
 def _event_to_container(event_type: str, event: dict) -> Container:
     event_id = event.get("event_id")
+    if not isinstance(event_id, str):
+        event_id = str(event_id)
     tenant = event.get("tenant_id", "")
     obj = event.get("object", "")
     state = event.get("object_state") or event.get("state") or ""
     severity = _ingest_severity(event)
     # stateful events carry an alert_status (open / ongoing / closed)
     status = "closed" if event.get("alert_status") == "closed" else "new"
-    cef = {k: v for k, v in event.items() if not k.startswith("_")}
+    cef, cef_types = _event_cef(event)
     artifact = {
         "name": f"TrackMe {event_type} event",
         "label": "event",
         "cef": cef,
+        "data": event,
         "source_data_identifier": event_id,
         "severity": severity,
     }
+    if cef_types:
+        artifact["cef_types"] = cef_types
     return Container(
         name=f"TrackMe {event_type} | {tenant} | {obj}"[:250],
         # No label: SOAR applies the asset's own ingest label ("Label to apply
@@ -3491,37 +3822,11 @@ def _event_to_container(event_type: str, event: dict) -> Container:
     )
 
 
-@app.on_poll()
-def on_poll(
-    params: OnPollParams, soar: SOARClient, asset: Asset
-) -> Iterator[Container]:
-    """Ingest TrackMe notable and/or stateful alert events as SOAR containers.
-
-    Events are deduplicated by their TrackMe event_id (mapped to the container
-    source_data_identifier), so overlapping poll windows never create duplicates.
-    The search window is therefore always the configured ``ingest_lookback``
-    rather than the narrow since-last-poll window SOAR supplies: a deliberately
-    generous, overlapping window (the default pairs a 5 minute poll interval
-    with a -30m lookback) means a late-arriving or briefly missed event is still
-    picked up by a subsequent poll, and dedup absorbs the repeats.
-    """
-    event_type = (asset.ingest_event_type or "both").lower()
-    if event_type != "both" and event_type not in _INGEST_SOURCES:
-        raise AssetMisconfiguration(
-            f"Invalid ingest_event_type '{asset.ingest_event_type}', valid options "
-            f"are: both, {', '.join(_INGEST_SOURCES)}"
-        )
-    types = list(_INGEST_SOURCES) if event_type == "both" else [event_type]
-
-    earliest = asset.ingest_lookback or "-30m"
-    latest = "now"
-
-    # Budget across event types so the cap is a per-poll total, not per-search.
-    # Validate before converting: 0.5 would truncate to 0 and silently turn the
-    # cap off (0 means no limit), and a negative value would skip ingestion.
+def _resolve_ingest_cap(asset: Asset, params: OnPollParams) -> int:
+    """Return the per-poll cap. None uses 1000; an explicit 0 is unlimited."""
     max_events = asset.ingest_max_events
     if max_events is None:
-        max_events = 0
+        max_events = _DEFAULT_INGEST_CAP
     if not isfinite(max_events) or max_events < 0 or max_events != int(max_events):
         raise AssetMisconfiguration(
             f"Invalid ingest_max_events '{asset.ingest_max_events}': it must be a "
@@ -3531,33 +3836,158 @@ def on_poll(
     if params.is_manual_poll() and params.container_count:
         manual = int(params.container_count)
         remaining = manual if not remaining else min(remaining, manual)
-    capped = bool(remaining)
+    return remaining
 
-    # A single tenant narrows to `tenant_id="x"`; several are OR'd together so
-    # one poll can cover a subset of tenants.
-    tenant_clause = ""
-    tenants = _csv_to_list(asset.ingest_tenant) if asset.ingest_tenant else []
-    if len(tenants) == 1:
-        tenant_clause = f' tenant_id="{tenants[0]}"'
-    elif tenants:
-        ors = " OR ".join(f'tenant_id="{t}"' for t in tenants)
-        tenant_clause = f" ({ors})"
 
-    for etype in types:
-        if capped and remaining <= 0:
-            logger.progress("Ingestion cap reached, skipping remaining event types")
-            break
-        index, sourcetype = _INGEST_SOURCES[etype]
-        spl = f'search index={index} sourcetype="{sourcetype}"{tenant_clause}'
-        logger.progress("Ingesting TrackMe %s events", etype)
-        rows = trackme_splunk_search(asset, spl, earliest, latest, remaining)
-        for row in rows:
-            event = _parse_event(row)
-            if not event.get("event_id"):
+class _IngestPage(NamedTuple):
+    """One event type's first search in a poll."""
+
+    etype: str
+    events: list[dict]
+    requested: int | None
+    truncated: bool
+    error: ActionFailure | None = None
+
+
+def _event_identity(event: dict) -> str:
+    event_id = event.get("event_id")
+    if isinstance(event_id, str) and event_id:
+        return event_id
+    return str(event_id)
+
+
+def _search_ingest_events(
+    asset: Asset,
+    etype: str,
+    earliest: str,
+    latest: str,
+    max_count: int,
+    tenant_clause: str,
+) -> tuple[list[dict], int]:
+    """Search one alert source. ``max_count`` of 0 asks Splunk for every hit."""
+    default_index, sourcetype, index_attr = _INGEST_SOURCES[etype]
+    indexes = _validated_indexes(getattr(asset, index_attr, None), default_index)
+    spl = (
+        f"search {_index_clause(indexes)} sourcetype={_spl_quoted(sourcetype)}"
+        f"{tenant_clause}"
+    )
+    logger.progress("Ingesting TrackMe %s events", etype)
+    rows = trackme_splunk_search(asset, spl, earliest, latest, max_count)
+    events = []
+    for row in rows:
+        event = _parse_event(row)
+        if event.get("event_id"):
+            events.append(event)
+    return events, len(rows)
+
+
+@app.on_poll()
+def on_poll(
+    params: OnPollParams, soar: SOARClient, asset: Asset
+) -> Iterator[Container]:
+    """Ingest TrackMe notable and/or stateful alert events as SOAR containers.
+
+    Events are deduplicated by their TrackMe event_id (mapped to the container
+    source_data_identifier). Scheduled polls search ``ingest_lookback`` through
+    now so a late event is still picked up. Poll Now searches the
+    ``start_time``/``end_time`` window SOAR supplies when both bounds are set,
+    converting those epoch milliseconds to Splunk epoch seconds.
+
+    The cap is split across enabled types and the preferred type rotates, so a
+    cap of 1 alternates. A type that returns fewer events than its share gives
+    the remainder to a type that still has events. The poll never emits more
+    than the cap. A failed search does not skip the other type; containers from
+    the healthy type are yielded and the error is then raised.
+    """
+    event_type = (asset.ingest_event_type or "both").lower()
+    if event_type != "both" and event_type not in _INGEST_SOURCES:
+        raise AssetMisconfiguration(
+            f"Invalid ingest_event_type '{asset.ingest_event_type}', valid options "
+            f"are: both, {', '.join(_INGEST_SOURCES)}"
+        )
+    types = list(_INGEST_SOURCES) if event_type == "both" else [event_type]
+    earliest, latest = _poll_search_window(params, asset)
+    cap = _resolve_ingest_cap(asset, params)
+    rotation = _take_ingest_rotation(asset, len(types))
+    ordered = _rotate_event_types(types, rotation)
+    budgets = _ingest_type_budgets(ordered, cap)
+    tenant_clause = _tenant_clause(_validated_tenants(asset.ingest_tenant))
+
+    seen: set[str] = set()
+    emitted = 0
+    errors: list[ActionFailure] = []
+    pages: list[_IngestPage] = []
+
+    def _yield_new(etype: str, events: list[dict], limit: int | None):
+        nonlocal emitted
+        produced = 0
+        for event in events:
+            if limit is not None and produced >= limit:
+                break
+            if cap > 0 and emitted >= cap:
+                break
+            identity = _event_identity(event)
+            if identity in seen:
                 continue
-            if capped:
-                remaining -= 1
+            seen.add(identity)
             yield _event_to_container(etype, event)
+            produced += 1
+            emitted += 1
+
+    for etype in ordered:
+        budget = budgets[etype]
+        if budget == 0:
+            pages.append(_IngestPage(etype, [], 0, False))
+            continue
+        requested = None if budget is None else budget
+        max_count = 0 if requested is None else requested
+        try:
+            events, row_count = _search_ingest_events(
+                asset, etype, earliest, latest, max_count, tenant_clause
+            )
+        except AssetMisconfiguration:
+            raise
+        except ActionFailure as exc:
+            errors.append(exc)
+            pages.append(_IngestPage(etype, [], requested, False, exc))
+            continue
+        truncated = requested is not None and row_count >= requested
+        pages.append(_IngestPage(etype, events, requested, truncated))
+        yield from _yield_new(etype, events, requested)
+
+    # A type that came back short, or that failed, leaves room under the cap.
+    # Give that room to a type whose first page was full, and to a type the
+    # initial split did not search. A second search asks for the rows already
+    # seen plus the leftover, and event_id drops the duplicates.
+    if cap > 0 and emitted < cap:
+        leftover = cap - emitted
+        for page in pages:
+            if leftover <= 0:
+                break
+            if page.error is not None or page.requested is None:
+                continue
+            if not page.truncated and page.requested != 0:
+                continue
+            try:
+                events, _row_count = _search_ingest_events(
+                    asset,
+                    page.etype,
+                    earliest,
+                    latest,
+                    page.requested + leftover,
+                    tenant_clause,
+                )
+            except AssetMisconfiguration:
+                raise
+            except ActionFailure as exc:
+                errors.append(exc)
+                continue
+            before = emitted
+            yield from _yield_new(page.etype, events, leftover)
+            leftover -= emitted - before
+
+    if errors:
+        raise errors[0]
 
 
 if __name__ == "__main__":

@@ -169,5 +169,33 @@ def trackme_splunk_search(
             "count": str(max_count),
         },
     )
-    rows = response.get("results") if isinstance(response, dict) else None
-    return rows if isinstance(rows, list) else []
+    if not isinstance(response, dict):
+        raise ActionFailure(
+            "Splunk search returned an unexpected payload "
+            f"(expected a JSON object, got {type(response).__name__})."
+        )
+
+    messages = response.get("messages")
+    errors: list[str] = []
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict):
+                level = str(message.get("type", "")).upper()
+                if level in {"ERROR", "FATAL"}:
+                    errors.append(str(message.get("text") or message))
+            elif isinstance(message, str):
+                errors.append(message)
+    if errors:
+        raise ActionFailure("Splunk search failed: " + "; ".join(errors))
+
+    if "results" not in response:
+        raise ActionFailure(
+            "Splunk search response did not include a results field, so an empty "
+            "poll would hide a search problem."
+        )
+    rows = response["results"]
+    if not isinstance(rows, list):
+        raise ActionFailure(
+            f"Splunk search results field was not a list (got {type(rows).__name__})."
+        )
+    return rows
